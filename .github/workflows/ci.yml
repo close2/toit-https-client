@@ -1,0 +1,24 @@
+name: CI
+
+on:
+  push:
+  pull_request:
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: toitlang/action-setup@v1
+        with:
+          toit-version: v2.0.0
+      - name: Install packages
+        run: |
+          toit pkg install
+          (cd tests && toit pkg install)
+      - name: Analyze
+        run: |
+          toit analyze -Werror src/*.toit
+          (cd tests && toit analyze -Werror *.toit)
+      - name: Run tests
+        run: (cd tests && toit https-client-test.toit)

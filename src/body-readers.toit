@@ -1,0 +1,223 @@
+// Copyright (C) 2026 close2.
+// Use of this source code is governed by an MIT-style license that can be
+// found in the LICENSE file.
+
+import io
+
+import .headers show Headers
+
+/**
+Reads one `\r\n`-terminated ASCII line up to $max-len bytes, tracking cumulative
+bytes via a 2-element `[bytes-read]` budget counter if provided.
+Returns `null` on clean EOF before any byte of the line is read.
+*/
+read-crlf-line reader/io.Reader --max-len/int -> string?:
+  buf := io.Buffer
+  while buf.size < max-len:
+    if not reader.try-ensure-buffered 1:
+      if buf.size == 0: return null
+      throw "UNEXPECTED_EOF: truncated HTTP header line"
+    b := reader.read-byte
+    if b == '\n':
+      raw := buf.bytes
+      if raw.is-empty or raw[raw.size - 1] != '\r':
+        return raw.to-string-non-throwing
+      return raw[..raw.size - 1].to-string-non-throwing
+    buf.write-byte b
+  throw "HEADER_TOO_LARGE: HTTP header line exceeds $max-len bytes"
+
+/**
+Reads bounded HTTP response headers after the status line into a $Headers map.
+*/
+read-response-headers reader/io.Reader --max-header-size/int --initial-bytes/int -> Headers:
+  total := initial-bytes
+  headers := Headers
+  while true:
+    remaining := max-header-size - total
+    if remaining <= 0:
+      throw "HEADER_TOO_LARGE: response headers exceed $max-header-size bytes"
+    line := read-crlf-line reader --max-len=remaining
+    if line == null:
+      throw "UNEXPECTED_EOF: truncated HTTP response headers"
+    total += line.size + 2
+    if line.is-empty:
+      return headers
+    colon := line.index-of ":"
+    if colon <= 0:
+      throw "PROTOCOL_ERROR: malformed HTTP header line"
+    name := line[..colon].trim
+    value := line[colon + 1..].trim
+    headers.add name value
+
+/**
+Body reader that completes immediately with zero bytes.
+*/
+class EmptyReader extends io.Reader:
+  on-complete_/Lambda? := null
+  done_/bool := false
+
+  constructor --on-complete/Lambda?=null:
+    on-complete_ = on-complete
+    notify-done_
+
+  read_ -> ByteArray?:
+    notify-done_
+    return null
+
+  notify-done_ -> none:
+    if done_: return
+    done_ = true
+    if on-complete_:
+      cb := on-complete_
+      on-complete_ = null
+      cb.call
+
+/**
+Streaming HTTP/1.1 fixed `Content-Length` body reader.
+*/
+class FixedLengthReader extends io.Reader:
+  raw-reader_/io.Reader
+  remaining_/int := 0
+  on-complete_/Lambda? := null
+  done_/bool := false
+
+  constructor .raw-reader_ .remaining_ --on-complete/Lambda?=null:
+    on-complete_ = on-complete
+    if remaining_ == 0:
+      notify-done_
+
+  read_ -> ByteArray?:
+    if remaining_ <= 0:
+      notify-done_
+      return null
+    chunk := raw-reader_.read --max-size=remaining_
+    if not chunk:
+      throw "UNEXPECTED_EOF: truncated response body ($remaining_ bytes remaining)"
+    remaining_ -= chunk.size
+    if remaining_ == 0:
+      notify-done_
+    return chunk
+
+  notify-done_ -> none:
+    if done_: return
+    done_ = true
+    if on-complete_:
+      cb := on-complete_
+      on-complete_ = null
+      cb.call
+
+/**
+Streaming HTTP/1.1 `Transfer-Encoding: chunked` body reader with bounded chunk
+headers and trailers.
+*/
+class ChunkedReader extends io.Reader:
+  static MAX-CHUNK-LINE_ ::= 128
+
+  raw-reader_/io.Reader
+  max-trailer-size_/int
+  on-complete_/Lambda? := null
+  chunk-remaining_/int := 0
+  need-crlf_/bool := false
+  finished_/bool := false
+  done_/bool := false
+
+  constructor .raw-reader_ --max-trailer-size/int=8192 --on-complete/Lambda?=null:
+    max-trailer-size_ = max-trailer-size
+    on-complete_ = on-complete
+
+  read_ -> ByteArray?:
+    if finished_:
+      notify-done_
+      return null
+
+    while true:
+      if chunk-remaining_ > 0:
+        chunk := raw-reader_.read --max-size=chunk-remaining_
+        if not chunk:
+          throw "UNEXPECTED_EOF: truncated HTTP chunk"
+        chunk-remaining_ -= chunk.size
+        if chunk-remaining_ == 0:
+          need-crlf_ = true
+        return chunk
+
+      if need-crlf_:
+        consume-crlf_
+        need-crlf_ = false
+
+      line := read-crlf-line raw-reader_ --max-len=MAX-CHUNK-LINE_
+      if line == null or line.is-empty:
+        throw "PROTOCOL_ERROR: malformed HTTP chunk size line"
+      semi := line.index-of ";"
+      hex := (semi >= 0 ? line[..semi] : line).trim
+      if hex.is-empty:
+        throw "PROTOCOL_ERROR: empty HTTP chunk size"
+      size := parse-hex_ hex
+      if size == 0:
+        skip-trailers_
+        finished_ = true
+        notify-done_
+        return null
+      chunk-remaining_ = size
+
+  consume-crlf_ -> none:
+    if not raw-reader_.try-ensure-buffered 2:
+      throw "PROTOCOL_ERROR: missing CRLF after HTTP chunk data"
+    b0 := raw-reader_.read-byte
+    b1 := raw-reader_.read-byte
+    if b0 != '\r' or b1 != '\n':
+      throw "PROTOCOL_ERROR: missing CRLF after HTTP chunk data"
+
+  skip-trailers_ -> none:
+    total := 0
+    while true:
+      remaining := max-trailer-size_ - total
+      if remaining <= 0:
+        throw "HEADER_TOO_LARGE: chunk trailers exceed $max-trailer-size_ bytes"
+      line := read-crlf-line raw-reader_ --max-len=remaining
+      if line == null:
+        throw "UNEXPECTED_EOF: truncated chunk trailers"
+      total += line.size + 2
+      if line.is-empty: return
+
+  notify-done_ -> none:
+    if done_: return
+    done_ = true
+    if on-complete_:
+      cb := on-complete_
+      on-complete_ = null
+      cb.call
+
+  static parse-hex_ s/string -> int:
+    val := 0
+    if s.size > 12: throw "PROTOCOL_ERROR: HTTP chunk size too large"
+    s.do: | c |
+      digit/int := 0
+      if '0' <= c and c <= '9': digit = c - '0'
+      else if 'a' <= c and c <= 'f': digit = 10 + (c - 'a')
+      else if 'A' <= c and c <= 'F': digit = 10 + (c - 'A')
+      else: throw "PROTOCOL_ERROR: invalid hex digit in chunk size"
+      val = (val << 4) | digit
+    return val
+
+/**
+Streaming HTTP/1.1 body reader terminated by transport EOF.
+*/
+class UntilEofReader extends io.Reader:
+  raw-reader_/io.Reader
+  on-complete_/Lambda? := null
+  done_/bool := false
+
+  constructor .raw-reader_ --on-complete/Lambda?=null:
+    on-complete_ = on-complete
+
+  read_ -> ByteArray?:
+    if done_: return null
+    chunk := raw-reader_.read
+    if not chunk:
+      done_ = true
+      if on-complete_:
+        cb := on-complete_
+        on-complete_ = null
+        cb.call
+      return null
+    return chunk

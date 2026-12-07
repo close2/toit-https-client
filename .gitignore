@@ -1,0 +1,6 @@
+.packages/
+*.pem
+*.key
+*.der
+*.crt
+*.snapshot
