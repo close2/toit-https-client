@@ -4,3 +4,4 @@
 *.der
 *.crt
 *.snapshot
+.tmp-shake-*/
