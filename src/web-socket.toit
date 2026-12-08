@@ -137,14 +137,17 @@ class WebSocket:
       payload-len := len7
       if len7 == 126:
         payload-len = socket_.in.big-endian.read-uint16
+        if payload-len < 126:
+          close-with-protocol-error_ 1002 "WEBSOCKET_PROTOCOL_ERROR: non-minimal 16-bit frame length"
       else if len7 == 127:
         payload-len = socket_.in.big-endian.read-int64
+        if payload-len < 0 or payload-len <= 0xffff:
+          close-with-protocol-error_ 1002 "WEBSOCKET_PROTOCOL_ERROR: invalid 64-bit frame length"
 
       is-control := (opcode & 0x08) != 0
       if is-control:
         if not fin or payload-len > 125:
-          close --code=1002
-          throw "WEBSOCKET_PROTOCOL_ERROR: invalid control frame"
+          close-with-protocol-error_ 1002 "WEBSOCKET_PROTOCOL_ERROR: invalid control frame"
         payload := payload-len == 0 ? #[] : (socket_.in.read-bytes payload-len)
         if opcode == OP-PING_:
           if not closed_:
@@ -153,44 +156,47 @@ class WebSocket:
         if opcode == OP-PONG_:
           continue
         if opcode == OP-CLOSE_:
-          echo-code := payload.size >= 2 ? (BIG-ENDIAN.uint16 payload 0) : 1000
+          if payload.size == 1:
+            close-with-protocol-error_ 1002 "WEBSOCKET_PROTOCOL_ERROR: 1-byte close payload"
+          echo-code := 1000
+          if payload.size >= 2:
+            echo-code = BIG-ENDIAN.uint16 payload 0
+            if not is-valid-wire-close-code_ echo-code:
+              close-with-protocol-error_ 1002 "WEBSOCKET_PROTOCOL_ERROR: invalid close code $echo-code"
+            decode-utf8_ payload[2..]
           close --code=echo-code
           return null
-        close --code=1002
-        throw "WEBSOCKET_PROTOCOL_ERROR: unsupported control opcode $opcode"
+        close-with-protocol-error_ 1002 "WEBSOCKET_PROTOCOL_ERROR: unsupported control opcode $opcode"
 
       if payload-len < 0 or payload-len > max-message-size_:
-        close --code=1009
-        throw "WEBSOCKET_MESSAGE_TOO_LARGE: frame length $payload-len exceeds $max-message-size_"
+        close-with-protocol-error_ 1009 "WEBSOCKET_MESSAGE_TOO_LARGE: frame length $payload-len exceeds $max-message-size_"
 
       payload := payload-len == 0 ? #[] : (socket_.in.read-bytes payload-len)
       if opcode == OP-CONTINUATION_:
         if frag-opcode < 0 or not frag-buf:
-          close --code=1002
-          throw "WEBSOCKET_PROTOCOL_ERROR: unexpected continuation frame"
+          close-with-protocol-error_ 1002 "WEBSOCKET_PROTOCOL_ERROR: unexpected continuation frame"
         if frag-buf.size + payload.size > max-message-size_:
-          close --code=1009
-          throw "WEBSOCKET_MESSAGE_TOO_LARGE"
+          close-with-protocol-error_ 1009 "WEBSOCKET_MESSAGE_TOO_LARGE"
         frag-buf.write payload
         if fin:
           bytes := frag-buf.bytes
           op := frag-opcode
-          return op == OP-TEXT_ ? bytes.to-string : bytes
+          return op == OP-TEXT_ ? (decode-utf8_ bytes) : bytes
       else if opcode == OP-TEXT_ or opcode == OP-BINARY_:
         if frag-opcode >= 0:
-          close --code=1002
-          throw "WEBSOCKET_PROTOCOL_ERROR: interleaved data frame"
+          close-with-protocol-error_ 1002 "WEBSOCKET_PROTOCOL_ERROR: interleaved data frame"
         if fin:
-          return opcode == OP-TEXT_ ? payload.to-string : payload
+          return opcode == OP-TEXT_ ? (decode-utf8_ payload) : payload
         frag-opcode = opcode
         frag-buf = io.Buffer
         frag-buf.write payload
       else:
-        close --code=1002
-        throw "WEBSOCKET_PROTOCOL_ERROR: unknown opcode $opcode"
+        close-with-protocol-error_ 1002 "WEBSOCKET_PROTOCOL_ERROR: unknown opcode $opcode"
 
   /** Closes the WebSocket cleanly with RFC 6455 status $code and optional $reason. */
   close --code/int=1000 --reason/string="" -> none:
+    if not is-valid-wire-close-code_ code:
+      throw "INVALID_ARGUMENT: invalid WebSocket close code $code"
     if closed_: return
     if not close-sent_:
       close-sent_ = true
@@ -202,6 +208,25 @@ class WebSocket:
       catch: send-frame_ OP-CLOSE_ payload
     closed_ = true
     catch: socket_.close
+
+  close-with-protocol-error_ code/int msg/string -> none:
+    close --code=code
+    throw msg
+
+  decode-utf8_ bytes/ByteArray -> string:
+    res/string? := null
+    err := catch:
+      res = bytes.to-string
+    if err or res == null:
+      close --code=1007
+      throw "WEBSOCKET_INVALID_UTF8: invalid UTF-8 in text frame"
+    return res
+
+  static is-valid-wire-close-code_ code/int -> bool:
+    if code >= 1000 and code <= 1003: return true
+    if code >= 1007 and code <= 1011: return true
+    if code >= 3000 and code <= 4999: return true
+    return false
 
   send-frame_ opcode/int data/io.Data -> none:
     if closed_: throw "WEBSOCKET_CLOSED"
