@@ -4,11 +4,20 @@
 
 import io
 
-import .headers show Headers
+import .headers show Headers is-valid-http-token validate-header-value
+
+/** Strips leading and trailing HTTP optional whitespace (`SP` / `HTAB`). */
+trim-ows s/string -> string:
+  start := 0
+  while start < s.size and (s[start] == ' ' or s[start] == '\t'):
+    start++
+  end := s.size
+  while end > start and (s[end - 1] == ' ' or s[end - 1] == '\t'):
+    end--
+  return s[start..end]
 
 /**
-Reads one `\r\n`-terminated ASCII line up to $max-len bytes, tracking cumulative
-bytes via a 2-element `[bytes-read]` budget counter if provided.
+Reads one `\r\n`-terminated ASCII line up to $max-len bytes.
 Returns `null` on clean EOF before any byte of the line is read.
 */
 read-crlf-line reader/io.Reader --max-len/int -> string?:
@@ -18,11 +27,16 @@ read-crlf-line reader/io.Reader --max-len/int -> string?:
       if buf.size == 0: return null
       throw "UNEXPECTED_EOF: truncated HTTP header line"
     b := reader.read-byte
+    if b == 0x00:
+      throw "PROTOCOL_ERROR: NUL byte in HTTP header line"
+    if b == '\r':
+      if not reader.try-ensure-buffered 1:
+        throw "UNEXPECTED_EOF: truncated CRLF in HTTP header line"
+      if reader.read-byte != '\n':
+        throw "PROTOCOL_ERROR: bare CR in HTTP header line"
+      return buf.bytes.to-string-non-throwing
     if b == '\n':
-      raw := buf.bytes
-      if raw.is-empty or raw[raw.size - 1] != '\r':
-        return raw.to-string-non-throwing
-      return raw[..raw.size - 1].to-string-non-throwing
+      return buf.bytes.to-string-non-throwing
     buf.write-byte b
   throw "HEADER_TOO_LARGE: HTTP header line exceeds $max-len bytes"
 
@@ -45,8 +59,10 @@ read-response-headers reader/io.Reader --max-header-size/int --initial-bytes/int
     colon := line.index-of ":"
     if colon <= 0:
       throw "PROTOCOL_ERROR: malformed HTTP header line"
-    name := line[..colon].trim
-    value := line[colon + 1..].trim
+    name := line[..colon]
+    if not is-valid-http-token name:
+      throw "PROTOCOL_ERROR: invalid HTTP header name '$name'"
+    value := trim-ows line[colon + 1..]
     headers.add name value
 
 /**
@@ -178,6 +194,13 @@ class ChunkedReader extends io.Reader:
         throw "UNEXPECTED_EOF: truncated chunk trailers"
       total += line.size + 2
       if line.is-empty: return
+      colon := line.index-of ":"
+      if colon <= 0:
+        throw "PROTOCOL_ERROR: malformed HTTP trailer line"
+      name := line[..colon]
+      if not is-valid-http-token name:
+        throw "PROTOCOL_ERROR: invalid HTTP trailer name '$name'"
+      validate-header-value (trim-ows line[colon + 1..])
 
   notify-done_ -> none:
     if done_: return
@@ -200,24 +223,51 @@ class ChunkedReader extends io.Reader:
     return val
 
 /**
+Reader wrapper enforcing a per-read timeout and invoking an abort callback on error/timeout.
+*/
+class TimedBodyReader extends io.Reader:
+  raw_/io.Reader
+  timeout_/Duration
+  on-error_/Lambda? := null
+
+  constructor .raw_ .timeout_ on-error/Lambda?=null:
+    on-error_ = on-error
+
+  read_ -> ByteArray?:
+    try:
+      return with-timeout timeout_: raw_.read
+    finally: | is-exception _ |
+      if is-exception and on-error_:
+        cb := on-error_
+        on-error_ = null
+        cb.call
+    unreachable
+
+/**
 Streaming HTTP/1.1 body reader terminated by transport EOF.
 */
 class UntilEofReader extends io.Reader:
   raw-reader_/io.Reader
   on-complete_/Lambda? := null
+  verify-clean-eof_/Lambda? := null
   done_/bool := false
 
-  constructor .raw-reader_ --on-complete/Lambda?=null:
+  constructor .raw-reader_ --on-complete/Lambda?=null --verify-clean-eof/Lambda?=null:
     on-complete_ = on-complete
+    verify-clean-eof_ = verify-clean-eof
 
   read_ -> ByteArray?:
     if done_: return null
     chunk := raw-reader_.read
     if not chunk:
       done_ = true
-      if on-complete_:
-        cb := on-complete_
-        on-complete_ = null
-        cb.call
+      verify := verify-clean-eof_
+      verify-clean-eof_ = null
+      cb := on-complete_
+      on-complete_ = null
+      try:
+        if verify: verify.call
+      finally:
+        if cb: cb.call
       return null
     return chunk

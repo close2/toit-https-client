@@ -23,14 +23,17 @@ class Response:
   /** Streaming response body reader. */
   body/io.Reader
   abort-cb_/Lambda? := null
+  read-timeout_/Duration? := null
 
   constructor
       --.status-code
       --.status-message
       --.headers
       --.body
-      --abort-callback/Lambda?=null:
+      --abort-callback/Lambda?=null
+      --read-timeout/Duration?=null:
     abort-cb_ = abort-callback
+    read-timeout_ = read-timeout
 
   /**
   Buffers and returns the entire response body up to $max-size bytes.
@@ -38,12 +41,22 @@ class Response:
   */
   read-all --max-size/int=DEFAULT-MAX-BODY-SIZE -> ByteArray:
     buf := io.Buffer
+    if read-timeout_:
+      try:
+        with-timeout read-timeout_:
+          read-all-into_ buf max-size
+      finally: | is-exception _ |
+        if is-exception: close
+      return buf.bytes
+    read-all-into_ buf max-size
+    return buf.bytes
+
+  read-all-into_ buf/io.Buffer max-size/int -> none:
     while chunk := body.read:
       if buf.size + chunk.size > max-size:
         close
         throw "RESPONSE_TOO_LARGE: body exceeds $max-size bytes"
       buf.write chunk
-    return buf.bytes
 
   /** Buffers and decodes the response body as UTF-8 text (up to $max-size bytes). */
   read-string --max-size/int=DEFAULT-MAX-BODY-SIZE -> string:
