@@ -3,6 +3,6 @@ description: Low-RAM HTTPS/1.1 and WSS client for ESP32 and host built on pure-T
 dependencies:
   tls13:
     url: github.com/close2/toit-tls13
-    version: ^0.2.0
+    version: ^0.2.1
 environment:
   sdk: ^2.0.0

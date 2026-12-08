@@ -535,6 +535,7 @@ class Client:
           --session-ticket=(cached-ticket or base-tls-config_.session-ticket)
           --on-session-ticket=on-ticket
           --verify-time=base-tls-config_.verify-time
+          --allow-unsynced-clock=base-tls-config_.allow-unsynced-clock
           --verify-hostname=base-tls-config_.verify-hostname
           --require-close-notify=base-tls-config_.require-close-notify
 

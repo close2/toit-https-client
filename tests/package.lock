@@ -14,9 +14,9 @@ packages:
     url: github.com/close2/toit-https-server
     version: 0.1.2
   github.com/close2/toit-tls13-0:
-    hash: 6e5197dc574c41f765c48f090987e99ed154787e
+    hash: cd9ec451b2c7918494a967aaff8255a41971a090
     url: github.com/close2/toit-tls13
-    version: 0.2.0
+    version: 0.2.1
   github.com/toitlang/pkg-host-1:
     hash: b78cdacd971ad50ecb1d82844b32a5f27402038e
     url: github.com/toitlang/pkg-host
