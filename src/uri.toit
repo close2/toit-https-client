@@ -15,7 +15,11 @@ class ParsedUri:
   /** Non-empty origin-form path + optional `?query` starting with `"/"`. */
   path/string
 
-  constructor --.scheme --.host --.port --.path:
+  constructor --.scheme --host/string --.port --.path:
+    normalized-host := host.to-ascii-lower
+    validate-host_ normalized-host
+    validate-path_ path
+    this.host = normalized-host
 
   /** Whether this URI uses TLS (`"https"` or `"wss"`). */
   is-tls -> bool:
@@ -37,7 +41,7 @@ class ParsedUri:
 
   /** Parses an absolute URI string (`https://...`, `http://...`, `wss://...`, `ws://...`). */
   static parse raw/string -> ParsedUri:
-    trimmed := raw.trim
+    trimmed := trim-ows_ raw
     scheme-sep := trimmed.index-of "://"
     if scheme-sep < 0:
       throw "INVALID_URI: missing scheme in '$raw'"
@@ -92,8 +96,8 @@ class ParsedUri:
 
   /** Resolves a redirect `Location` header relative to this URI. */
   resolve location/string -> ParsedUri:
-    loc := location.trim
-    if loc.contains "://":
+    loc := trim-ows_ location
+    if has-uri-scheme_ loc:
       return ParsedUri.parse loc
     if loc.starts-with "//":
       return ParsedUri.parse "$scheme:$loc"
@@ -112,6 +116,45 @@ class ParsedUri:
 
   static parse-port_ s/string -> int:
     if s.is-empty: throw "INVALID_URI: empty port"
+    s.do: | c |
+      if c < '0' or c > '9': throw "INVALID_URI: invalid port '$s'"
     p := int.parse s
     if p < 1 or p > 65535: throw "INVALID_URI: port out of range $p"
     return p
+
+  static trim-ows_ s/string -> string:
+    start := 0
+    while start < s.size and (s[start] == ' ' or s[start] == '\t'):
+      start++
+    end := s.size
+    while end > start and (s[end - 1] == ' ' or s[end - 1] == '\t'):
+      end--
+    return s[start..end]
+
+  static has-uri-scheme_ s/string -> bool:
+    sep := s.index-of "://"
+    if sep <= 0: return false
+    c0 := s.at --raw 0
+    if not (('A' <= c0 and c0 <= 'Z') or ('a' <= c0 and c0 <= 'z')):
+      return false
+    for i := 1; i < sep; i++:
+      c := s.at --raw i
+      if ('A' <= c and c <= 'Z') or ('a' <= c and c <= 'z') or ('0' <= c and c <= '9') or
+          c == '+' or c == '-' or c == '.':
+        continue
+      return false
+    return true
+
+  static validate-host_ h/string -> none:
+    if h.is-empty: throw "INVALID_URI: empty host"
+    for i := 0; i < h.size; i++:
+      b := h.at --raw i
+      if b <= 0x20 or b >= 0x7f or b == '/' or b == '?' or b == '#' or b == '@' or b == '\\':
+        throw "INVALID_URI: illegal character in host"
+
+  static validate-path_ p/string -> none:
+    if not p.starts-with "/": throw "INVALID_URI: path must start with '/'"
+    for i := 0; i < p.size; i++:
+      b := p.at --raw i
+      if b <= 0x20 or b == 0x7f:
+        throw "INVALID_URI: illegal character in path"

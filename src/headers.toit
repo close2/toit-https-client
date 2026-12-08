@@ -2,6 +2,32 @@
 // Use of this source code is governed by an MIT-style license that can be
 // found in the LICENSE file.
 
+/** Returns whether $s is a non-empty RFC 9110 Section 5.6.2 `token` (`1*tchar`). */
+is-valid-http-token s/string -> bool:
+  if s.is-empty: return false
+  for i := 0; i < s.size; i++:
+    b := s.at --raw i
+    if ('0' <= b and b <= '9') or ('A' <= b and b <= 'Z') or ('a' <= b and b <= 'z'):
+      continue
+    if b == '!' or b == '#' or b == '$' or b == '%' or b == '&' or b == '\'' or
+        b == '*' or b == '+' or b == '-' or b == '.' or b == '^' or b == '_' or
+        b == '`' or b == '|' or b == '~':
+      continue
+    return false
+  return true
+
+/** Throws `"INVALID_HEADER_NAME"` if $name is not a valid RFC 9110 `token`. */
+validate-header-name name/string -> none:
+  if not is-valid-http-token name:
+    throw "INVALID_HEADER_NAME: '$name'"
+
+/** Throws `"INVALID_HEADER_VALUE"` if $value contains `\r`, `\n`, `\x00`, or CTLs. */
+validate-header-value value/string -> none:
+  for i := 0; i < value.size; i++:
+    b := value.at --raw i
+    if b == 0x00 or (b < 0x20 and b != '\t') or b == 0x7f:
+      throw "INVALID_HEADER_VALUE"
+
 /**
 Case-insensitive HTTP header map preserving insertion order.
 */
@@ -24,12 +50,16 @@ class Headers:
 
   /** Replaces all values for $name with $value. */
   set name/string value/string -> none:
+    validate-header-name name
+    validate-header-value value
     lower := name.to-ascii-lower
     keys_[lower] = name
     values_[lower] = [value]
 
   /** Appends $value to $name. */
   add name/string value/string -> none:
+    validate-header-name name
+    validate-header-value value
     lower := name.to-ascii-lower
     if not keys_.contains lower:
       keys_[lower] = name
