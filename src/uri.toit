@@ -2,6 +2,8 @@
 // Use of this source code is governed by an MIT-style license that can be
 // found in the LICENSE file.
 
+import .headers show trim-ows
+
 /**
 Parsed HTTP/HTTPS/WS/WSS URI with host, port, scheme, and request-target path+query.
 */
@@ -41,7 +43,7 @@ class ParsedUri:
 
   /** Parses an absolute URI string (`https://...`, `http://...`, `wss://...`, `ws://...`). */
   static parse raw/string -> ParsedUri:
-    trimmed := trim-ows_ raw
+    trimmed := trim-ows raw
     scheme-sep := trimmed.index-of "://"
     if scheme-sep < 0:
       throw "INVALID_URI: missing scheme in '$raw'"
@@ -94,25 +96,90 @@ class ParsedUri:
       throw "INVALID_URI: empty host in '$raw'"
     return ParsedUri --scheme=scheme --host=host --port=port --path=path-part
 
-  /** Resolves a redirect `Location` header relative to this URI. */
+  /**
+  Resolves a redirect `Location` header relative to this URI following
+    RFC 3986 Section 5.2 (including dot-segment removal). Fragments are dropped.
+  */
   resolve location/string -> ParsedUri:
-    loc := trim-ows_ location
-    if has-uri-scheme_ loc:
-      return ParsedUri.parse loc
-    if loc.starts-with "//":
-      return ParsedUri.parse "$scheme:$loc"
-    if loc.starts-with "/":
-      frag := loc.index-of "#"
-      clean := frag >= 0 ? loc[..frag] : loc
-      return ParsedUri --scheme=scheme --host=host --port=port --path=clean
-    // Relative path without leading '/': resolve against parent directory of current path.
-    q := path.index-of "?"
-    base-path := q >= 0 ? path[..q] : path
-    last-slash := base-path.index-of --last "/"
-    prefix := last-slash >= 0 ? base-path[..last-slash + 1] : "/"
+    loc := trim-ows location
     frag := loc.index-of "#"
-    clean := frag >= 0 ? loc[..frag] : loc
-    return ParsedUri --scheme=scheme --host=host --port=port --path="$prefix$clean"
+    if frag >= 0: loc = loc[..frag]
+    if has-uri-scheme_ loc:
+      // RFC 3986 5.2.2: T.path = remove_dot_segments(R.path).
+      return (ParsedUri.parse loc).with-normalized-path_
+    if loc.starts-with "//":
+      return (ParsedUri.parse "$scheme:$loc").with-normalized-path_
+
+    ref-path := loc
+    ref-query/string? := null
+    q := loc.index-of "?"
+    if q >= 0:
+      ref-path = loc[..q]
+      ref-query = loc[q + 1..]
+
+    base-path := path
+    base-query/string? := null
+    bq := path.index-of "?"
+    if bq >= 0:
+      base-path = path[..bq]
+      base-query = path[bq + 1..]
+
+    target-path/string := ?
+    target-query/string? := ?
+    if ref-path.is-empty:
+      target-path = base-path
+      target-query = ref-query != null ? ref-query : base-query
+    else:
+      if ref-path.starts-with "/":
+        target-path = remove-dot-segments ref-path
+      else:
+        // RFC 3986 5.2.3 merge: the base always has an authority and a non-empty path.
+        last-slash := base-path.index-of --last "/"
+        merged := last-slash >= 0 ? "$base-path[..last-slash + 1]$ref-path" : "/$ref-path"
+        target-path = remove-dot-segments merged
+      target-query = ref-query
+    if not target-path.starts-with "/": target-path = "/$target-path"
+    full := target-query != null ? "$target-path?$target-query" : target-path
+    return ParsedUri --scheme=scheme --host=host --port=port --path=full
+
+  with-normalized-path_ -> ParsedUri:
+    q := path.index-of "?"
+    p := q >= 0 ? path[..q] : path
+    normalized := remove-dot-segments p
+    if not normalized.starts-with "/": normalized = "/$normalized"
+    if normalized == p: return this
+    full := q >= 0 ? "$normalized$path[q..]" : normalized
+    return ParsedUri --scheme=scheme --host=host --port=port --path=full
+
+  /** Removes `.` and `..` segments from $input as specified by RFC 3986 Section 5.2.4. */
+  static remove-dot-segments input/string -> string:
+    if not input.contains ".": return input
+    output := []  // List of segment strings, each starting with "/" (or not, for a relative first segment).
+    in := input
+    while not in.is-empty:
+      if in.starts-with "../":
+        in = in[3..]
+      else if in.starts-with "./":
+        in = in[2..]
+      else if in.starts-with "/./":
+        in = in[2..]
+      else if in == "/.":
+        in = "/"
+      else if in.starts-with "/../":
+        in = in[3..]
+        if not output.is-empty: output.remove-last
+      else if in == "/..":
+        in = "/"
+        if not output.is-empty: output.remove-last
+      else if in == "." or in == "..":
+        in = ""
+      else:
+        start := in.starts-with "/" ? 1 : 0
+        next := in.index-of "/" start
+        if next < 0: next = in.size
+        output.add in[..next]
+        in = in[next..]
+    return output.join ""
 
   static parse-port_ s/string -> int:
     if s.is-empty: throw "INVALID_URI: empty port"
@@ -122,28 +189,20 @@ class ParsedUri:
     if p < 1 or p > 65535: throw "INVALID_URI: port out of range $p"
     return p
 
-  static trim-ows_ s/string -> string:
-    start := 0
-    while start < s.size and (s[start] == ' ' or s[start] == '\t'):
-      start++
-    end := s.size
-    while end > start and (s[end - 1] == ' ' or s[end - 1] == '\t'):
-      end--
-    return s[start..end]
-
+  /** Whether $s starts with an RFC 3986 `scheme ":"` (before any `/`, `?` or `#`). */
   static has-uri-scheme_ s/string -> bool:
-    sep := s.index-of "://"
-    if sep <= 0: return false
+    if s.is-empty: return false
     c0 := s.at --raw 0
     if not (('A' <= c0 and c0 <= 'Z') or ('a' <= c0 and c0 <= 'z')):
       return false
-    for i := 1; i < sep; i++:
+    for i := 1; i < s.size; i++:
       c := s.at --raw i
+      if c == ':': return true
       if ('A' <= c and c <= 'Z') or ('a' <= c and c <= 'z') or ('0' <= c and c <= '9') or
           c == '+' or c == '-' or c == '.':
         continue
       return false
-    return true
+    return false
 
   static validate-host_ h/string -> none:
     if h.is-empty: throw "INVALID_URI: empty host"

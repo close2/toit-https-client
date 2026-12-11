@@ -20,5 +20,7 @@ jobs:
         run: |
           toit analyze -Werror src/*.toit
           (cd tests && toit analyze -Werror *.toit)
-      - name: Run tests
+      - name: Run tests (from tests/)
         run: (cd tests && toit https-client-test.toit)
+      - name: Run tests (from package root)
+        run: toit tests/https-client-test.toit

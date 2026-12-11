@@ -4,41 +4,60 @@
 
 import io
 
-import .headers show Headers is-valid-http-token validate-header-value
+import .constants show DEFAULT-MAX-HEADER-SIZE
+import .headers show Headers is-valid-http-token trim-ows validate-header-value
 
-/** Strips leading and trailing HTTP optional whitespace (`SP` / `HTAB`). */
-trim-ows s/string -> string:
-  start := 0
-  while start < s.size and (s[start] == ' ' or s[start] == '\t'):
-    start++
-  end := s.size
-  while end > start and (s[end - 1] == ' ' or s[end - 1] == '\t'):
-    end--
-  return s[start..end]
+// Re-exported for backward compatibility; defined in headers.toit.
+export trim-ows
 
 /**
-Reads one `\r\n`-terminated ASCII line up to $max-len bytes.
+Reads one `\r\n`-terminated (or bare `\n`-terminated) ASCII line whose content
+  is at most $max-len - 1 bytes.
 Returns `null` on clean EOF before any byte of the line is read.
+Throws on embedded NUL bytes, bare CRs, truncation and over-long lines.
 */
 read-crlf-line reader/io.Reader --max-len/int -> string?:
-  buf := io.Buffer
-  while buf.size < max-len:
-    if not reader.try-ensure-buffered 1:
-      if buf.size == 0: return null
-      throw "UNEXPECTED_EOF: truncated HTTP header line"
-    b := reader.read-byte
-    if b == 0x00:
-      throw "PROTOCOL_ERROR: NUL byte in HTTP header line"
-    if b == '\r':
-      if not reader.try-ensure-buffered 1:
-        throw "UNEXPECTED_EOF: truncated CRLF in HTTP header line"
-      if reader.read-byte != '\n':
-        throw "PROTOCOL_ERROR: bare CR in HTTP header line"
-      return buf.bytes.to-string-non-throwing
-    if b == '\n':
-      return buf.bytes.to-string-non-throwing
-    buf.write-byte b
-  throw "HEADER_TOO_LARGE: HTTP header line exceeds $max-len bytes"
+  if not reader.try-ensure-buffered 1: return null
+  // Content (< max-len bytes) + CR + LF.
+  limit := max-len + 1
+  idx := reader.index-of '\n' --to=limit
+  if idx < 0:
+    if reader.buffered-size >= limit:
+      throw "HEADER_TOO_LARGE: HTTP header line exceeds $max-len bytes"
+    throw "UNEXPECTED_EOF: truncated HTTP header line"
+  line := reader.read-bytes idx + 1
+  end := idx
+  if end > 0 and line[end - 1] == '\r': end--
+  if end >= max-len:
+    throw "HEADER_TOO_LARGE: HTTP header line exceeds $max-len bytes"
+  if (line.index-of '\r' --to=end) >= 0:
+    throw "PROTOCOL_ERROR: bare CR in HTTP header line"
+  if (line.index-of 0x00 --to=end) >= 0:
+    throw "PROTOCOL_ERROR: NUL byte in HTTP header line"
+  return line.to-string-non-throwing 0 end
+
+/**
+Parses an HTTP/1.x status line into `[code/int, reason/string]`.
+The status code must be exactly three ASCII digits in the range 100..599.
+*/
+parse-status-line line/string -> List:
+  if not line.starts-with "HTTP/1.":
+    throw "PROTOCOL_ERROR: unsupported HTTP status line '$line'"
+  sp1 := line.index-of " "
+  if sp1 < 0 or line.size < sp1 + 4:
+    throw "PROTOCOL_ERROR: malformed HTTP status line"
+  code := 0
+  for i := sp1 + 1; i < sp1 + 4; i++:
+    c := line.at --raw i
+    if c < '0' or c > '9':
+      throw "PROTOCOL_ERROR: invalid HTTP status code"
+    code = code * 10 + (c - '0')
+  if code < 100 or code > 599:
+    throw "PROTOCOL_ERROR: HTTP status code $code out of range"
+  rest := line[sp1 + 4..]
+  if not rest.is-empty and not rest.starts-with " ":
+    throw "PROTOCOL_ERROR: invalid HTTP status code"
+  return [code, rest.trim]
 
 /**
 Reads bounded HTTP response headers after the status line into a $Headers map.
@@ -137,7 +156,7 @@ class ChunkedReader extends io.Reader:
   finished_/bool := false
   done_/bool := false
 
-  constructor .raw-reader_ --max-trailer-size/int=8192 --on-complete/Lambda?=null:
+  constructor .raw-reader_ --max-trailer-size/int=DEFAULT-MAX-HEADER-SIZE --on-complete/Lambda?=null:
     max-trailer-size_ = max-trailer-size
     on-complete_ = on-complete
 

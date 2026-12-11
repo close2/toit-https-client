@@ -9,8 +9,9 @@ import net
 import net.tcp
 import tls13
 
-import .body-readers show ChunkedReader EmptyReader FixedLengthReader TimedBodyReader UntilEofReader read-crlf-line read-response-headers trim-ows
-import .headers show Headers is-valid-http-token validate-header-value
+import .body-readers show ChunkedReader EmptyReader FixedLengthReader TimedBodyReader UntilEofReader parse-status-line read-crlf-line read-response-headers
+import .constants as constants
+import .headers show Headers is-valid-http-token trim-ows validate-header-name validate-header-value
 import .response show Response
 import .uri show ParsedUri
 import .web-socket show WebSocket
@@ -28,15 +29,50 @@ or `lib/tls` dependencies.
 
 Maintains a single keep-alive socket per active origin and a 4-entry LRU cache of
 TLS 1.3 `NewSessionTicket` PSKs for rapid session resumption across reconnects.
+
+# Concurrency
+A $Client serves one request at a time and keeps at most one response body
+  in flight: starting a new request (or a WebSocket) aborts the connection of a
+  previous response whose body has not been read to the end. Requests from
+  several tasks are serialized, but a task that has not finished reading its
+  body will see it aborted when another task starts a request. Use one $Client
+  per task if requests must overlap.
+
+# Retries
+A request on a reused keep-alive connection is retried once on a fresh
+  connection if the connection fails (EOF, reset, TLS error) before any byte of
+  the response status line has arrived, provided the body is replayable (`null`
+  or `io.Data`, not an `io.Reader`). This also applies to non-idempotent methods
+  such as `POST`. To make this safe, idle connections older than the server's
+  `Keep-Alive: timeout=` (minus a 1 s margin), or older than
+  $DEFAULT-IDLE-REUSE-LIMIT for non-idempotent/streaming requests when the
+  server did not announce a timeout, are never reused.
+
+# Clock
+Certificate validity checks need a synced wall clock. On ESP32 sync the clock
+  (e.g. via NTP) before the first HTTPS request, or pass
+  `--allow-unsynced-clock` to skip validity-period checks while the clock is
+  obviously unset.
 */
 class Client:
   static DEFAULT-CONNECT-TIMEOUT ::= Duration --s=15
-  static DEFAULT-READ-TIMEOUT ::= Duration --s=30
-  static DEFAULT-MAX-HEADER-SIZE ::= 8192
+  static DEFAULT-READ-TIMEOUT ::= constants.DEFAULT-READ-TIMEOUT
+  static DEFAULT-WRITE-TIMEOUT ::= constants.DEFAULT-WRITE-TIMEOUT
+  static DEFAULT-MAX-HEADER-SIZE ::= constants.DEFAULT-MAX-HEADER-SIZE
   static DEFAULT-MAX-REDIRECTS ::= 5
+  /**
+  Maximum idle age of a keep-alive connection that is reused for a
+    non-idempotent or non-replayable request when the server did not send
+    `Keep-Alive: timeout=`.
+  */
+  static DEFAULT-IDLE-REUSE-LIMIT ::= Duration --s=4
+  static KEEP-ALIVE-MARGIN-MS_ ::= 1000
+  static MAX-KEEP-ALIVE-TIMEOUT-S_ ::= 3600
   static MAX-TICKET-CACHE-SIZE_ ::= 4
   static MAX-REDIRECT-DRAIN-BYTES_ ::= 4096
   static CORK-BODY-THRESHOLD_ ::= 1024
+  static WRITE-SLICE-SIZE_ ::= 16_384
+  static ALWAYS-SENSITIVE-HEADERS_ ::= ["authorization", "proxy-authorization", "cookie"]
 
   network_/tcp.Interface
   owned-network_/net.Client? := null
@@ -50,7 +86,10 @@ class Client:
   max-header-size_/int
   connect-timeout_/Duration
   read-timeout_/Duration
+  write-timeout_/Duration
   enable-resumption_/bool
+  allow-unsynced-clock_/bool
+  sensitive-headers_/List  // Lower-case header names stripped on cross-origin redirects.
 
   request-mutex_/monitor.Mutex := monitor.Mutex
   state-mutex_/monitor.Mutex := monitor.Mutex
@@ -58,6 +97,8 @@ class Client:
 
   idle-socket_/tcp.Socket? := null
   idle-origin_/string? := null
+  idle-since-us_/int := 0
+  idle-limit-ms_/int? := null  // From the server's `Keep-Alive: timeout=`, minus a margin.
   active-socket_/tcp.Socket? := null
   active-gen_/int := 0
 
@@ -68,6 +109,23 @@ class Client:
   /**
   Constructs an HTTPS/1.1 client over $network (opening `net.open` automatically
   if omitted).
+
+  $tls-config replaces the default TLS configuration completely. It cannot be
+    combined with $trust-roots, $spki-pins or $allow-unsynced-clock (set them in
+    the config instead); when $enable-resumption is true the client installs its
+    own ticket callback, so a config with `on-session-ticket` is rejected too.
+
+  $read-timeout bounds each blocking read (status line and headers together, then
+    each body read). $write-timeout bounds each individual socket write (request
+    head, each 16 KB slice of an `io.Data` body, each chunk of an `io.Reader`
+    body), so large uploads are not capped by $read-timeout.
+
+  $sensitive-headers lists extra header names (e.g. `"X-Api-Key"`) that, like
+    `Authorization`, `Proxy-Authorization` and `Cookie`, are removed when a
+    redirect leaves the original origin. `Host` is always removed on such redirects.
+
+  $allow-unsynced-clock is forwarded to `tls13.ClientConfig` (see the class
+    documentation about clocks on ESP32).
   */
   constructor
       network/tcp.Interface?=null
@@ -81,7 +139,23 @@ class Client:
       --max-header-size/int=DEFAULT-MAX-HEADER-SIZE
       --connect-timeout/Duration=DEFAULT-CONNECT-TIMEOUT
       --read-timeout/Duration=DEFAULT-READ-TIMEOUT
-      --enable-resumption/bool=true:
+      --write-timeout/Duration=DEFAULT-WRITE-TIMEOUT
+      --enable-resumption/bool=true
+      --allow-unsynced-clock/bool=false
+      --sensitive-headers/List=[]:
+    if tls-config:
+      if trust-roots or not spki-pins.is-empty:
+        throw "INVALID_ARGUMENT: --tls-config cannot be combined with --trust-roots or --spki-pins; set them in the tls13.ClientConfig"
+      if allow-unsynced-clock:
+        throw "INVALID_ARGUMENT: --tls-config cannot be combined with --allow-unsynced-clock; set it in the tls13.ClientConfig"
+      if enable-resumption and tls-config.on-session-ticket:
+        throw "INVALID_ARGUMENT: tls13.ClientConfig.on-session-ticket is never called with --enable-resumption=true; pass --enable-resumption=false to use your own callback"
+    sensitive := ALWAYS-SENSITIVE-HEADERS_.copy
+    sensitive-headers.do: | name/string |
+      validate-header-name name
+      lower := name.to-ascii-lower
+      if not sensitive.contains lower: sensitive.add lower
+    sensitive-headers_ = sensitive
     if network:
       network_ = network
     else:
@@ -98,7 +172,9 @@ class Client:
     max-header-size_ = max-header-size
     connect-timeout_ = connect-timeout
     read-timeout_ = read-timeout
+    write-timeout_ = write-timeout
     enable-resumption_ = enable-resumption
+    allow-unsynced-clock_ = allow-unsynced-clock
 
   /** Sends a `GET` request. */
   get
@@ -184,34 +260,51 @@ class Client:
       redirects := 0
       while true:
         resp := execute-single_ current-method current-uri current-headers current-body current-content-type
-        if follow-redirects_ and is-redirect_ resp.status-code:
-          loc := resp.headers.single "Location"
-          if loc and redirects < max-redirects_:
-            redirects++
-            drain-for-redirect_ resp
-            next-uri := current-uri.resolve loc
-            if next-uri.is-websocket:
-              throw "INVALID_REDIRECT: cannot redirect HTTP to WebSocket"
-            if current-uri.is-tls and not next-uri.is-tls and not allow-insecure-redirects_:
-              throw "INSECURE_REDIRECT: refused HTTPS to HTTP downgrade to $next-uri.host"
-            if not (current-uri.is-tls and not next-uri.is-tls and allow-insecure-redirects_):
-              check-scheme-allowed_ next-uri
-            if next-uri.origin-key != current-uri.origin-key:
-              current-headers.remove "Authorization"
-              current-headers.remove "Proxy-Authorization"
-              current-headers.remove "Cookie"
-            // Convert 303 (or 301/302 on POST) to bodyless GET per RFC 9110.
-            if resp.status-code == 303 or ((resp.status-code == 301 or resp.status-code == 302) and current-method == POST):
-              current-method = GET
-              current-body = null
-              current-content-type = null
-            else if current-body is io.Reader:
-              // Streaming reader cannot be replayed across a 307/308 redirect.
-              return resp
-            current-uri = next-uri
-            continue
-        return resp
+        if not (follow-redirects_ and is-redirect_ resp.status-code): return resp
+        loc := resp.headers.single "Location"
+        if not loc or redirects >= max-redirects_: return resp
+        status := resp.status-code
+        // RFC 9110 15.4: 303 (except for HEAD) and 301/302 after POST become a bodyless GET.
+        to-get := (status == 303 and current-method != HEAD) or
+            ((status == 301 or status == 302) and current-method == POST)
+        if not to-get and current-body is io.Reader:
+          // A streaming body cannot be replayed across a 307/308 redirect:
+          // return the redirect response with its body still unread.
+          return resp
+        next-uri/ParsedUri? := null
+        ok := false
+        try:
+          next-uri = current-uri.resolve loc
+          if next-uri.is-websocket:
+            throw "INVALID_REDIRECT: cannot redirect HTTP to WebSocket"
+          if current-uri.is-tls and not next-uri.is-tls and not allow-insecure-redirects_:
+            throw "INSECURE_REDIRECT: refused HTTPS to HTTP downgrade to $next-uri.host"
+          if not (current-uri.is-tls and not next-uri.is-tls and allow-insecure-redirects_):
+            check-scheme-allowed_ next-uri
+          ok = true
+        finally:
+          if not ok: resp.close
+        redirects++
+        drain-for-redirect_ resp
+        if next-uri.origin-key != current-uri.origin-key:
+          // Don't leak credentials or the original virtual host to another origin.
+          current-headers.remove "Host"
+          sensitive-headers_.do: current-headers.remove it
+        if to-get:
+          current-method = GET
+          current-body = null
+          current-content-type = null
+          strip-body-headers_ current-headers
+        current-uri = next-uri
     unreachable
+
+  static strip-body-headers_ headers/Headers -> none:
+    names := []
+    headers.do: | name/string _ |
+      lower := name.to-ascii-lower
+      if lower.starts-with "content-" and not names.contains lower: names.add lower
+    names.do: headers.remove it
+    headers.remove "Transfer-Encoding"
 
   /**
   Opens a client WebSocket (`wss://`, or `ws://` if `--allow-http=true`).
@@ -220,7 +313,7 @@ class Client:
   web-socket
       --uri/string
       --headers/Headers?=null
-      --max-message-size/int=65_536 -> WebSocket:
+      --max-message-size/int=WebSocket.DEFAULT-MAX-MESSAGE-SIZE -> WebSocket:
     request-mutex_.do:
       if closed_: throw "CLIENT_CLOSED"
       parsed := ParsedUri.parse uri
@@ -235,6 +328,7 @@ class Client:
             --max-header-size=max-header-size_
             --max-message-size=max-message-size
             --read-timeout=read-timeout_
+            --write-timeout=write-timeout_
         return ws
       finally: | is-exception _ |
         if is-exception: catch: sock.close
@@ -276,18 +370,18 @@ class Client:
       content-type/string? -> Response:
     abort-active-socket_
 
-    can-retry := (body == null or body is io.Data) and is-idempotent_ method
-    reused := false
-    sock := take-reusable-socket_ uri
-    if sock:
-      reused = true
-    else:
-      sock = connect-socket_ uri
+    replayable := body == null or body is io.Data
+    sock := take-reusable-socket_ uri --strict=(not (replayable and is-idempotent_ method))
+    reused := sock != null
+    if not sock: sock = connect-socket_ uri
 
     while true:
-      err := catch --unwind=(: not (reused and can-retry)):
-        return perform-on-socket_ sock method uri headers body content-type
-      // Stale keep-alive socket closed by peer before responding -> retry once on fresh socket.
+      exchange := Exchange_
+      can-retry := reused and replayable
+      catch --unwind=(: | e _ | not can-retry or exchange.response-started or e == DEADLINE-EXCEEDED-ERROR):
+        return perform-on-socket_ sock exchange method uri headers body content-type
+      // The reused keep-alive socket failed before any response byte arrived
+      // (typically closed by the peer while idle): retry once on a fresh socket.
       catch: sock.close
       reused = false
       sock = connect-socket_ uri
@@ -295,6 +389,7 @@ class Client:
 
   perform-on-socket_
       sock/tcp.Socket
+      exchange/Exchange_
       method/string
       uri/ParsedUri
       headers/Headers
@@ -306,127 +401,147 @@ class Client:
       gen = active-gen_
       active-socket_ = sock
 
+    // Aborts this exchange unless its body has already been fully read: a late
+    // `Response.close` must not kill a socket that went back to the pool and may
+    // already serve a later response.
     abort-cb := ::
-      state-mutex_.do:
-        if active-gen_ == gen:
-          active-gen_++
-        if identical active-socket_ sock:
-          active-socket_ = null
-        if identical idle-socket_ sock:
-          idle-socket_ = null
-          idle-origin_ = null
-      catch: sock.close
+      if not exchange.finished:
+        exchange.finished = true
+        state-mutex_.do:
+          if active-gen_ == gen:
+            active-gen_++
+          if identical active-socket_ sock:
+            active-socket_ = null
+          if identical idle-socket_ sock:
+            idle-socket_ = null
+            idle-origin_ = null
+        catch: sock.close
 
     completed := false
     try:
-      with-timeout read-timeout_:
-        send-request_ sock method uri headers body content-type
+      send-request_ sock method uri headers body content-type
 
+      code/int := 0
+      reason/string := ""
+      resp-headers/Headers? := null
+      keep-alive := false
+      with-timeout read-timeout_:
+        if not sock.in.try-ensure-buffered 1:
+          throw "UNEXPECTED_EOF: peer closed connection before HTTP status line"
+        exchange.response-started = true
         status-line := read-crlf-line sock.in --max-len=max-header-size_
         while true:
           if status-line == null:
             throw "UNEXPECTED_EOF: peer closed connection before HTTP status line"
-          if not status-line.starts-with "HTTP/1.":
-            throw "PROTOCOL_ERROR: unsupported HTTP status line '$status-line'"
-          sp1 := status-line.index-of " "
-          if sp1 < 0: throw "PROTOCOL_ERROR: malformed HTTP status line"
-          rest := status-line[sp1 + 1..]
-          sp2 := rest.index-of " "
-          code := int.parse (sp2 >= 0 ? rest[..sp2] : rest)
-          reason := sp2 >= 0 ? rest[sp2 + 1..].trim : ""
-          resp-headers := read-response-headers sock.in
+          parsed-status := parse-status-line status-line
+          code = parsed-status[0]
+          reason = parsed-status[1]
+          resp-headers = read-response-headers sock.in
               --max-header-size=max-header-size_
               --initial-bytes=(status-line.size + 2)
-
           // Consume interim 1xx responses (e.g. 100 Continue).
-          if code >= 100 and code < 200 and code != 101:
+          if code < 200 and code != 101:
             status-line = read-crlf-line sock.in --max-len=max-header-size_
             continue
+          keep-alive = should-keep-alive_ status-line resp-headers
+          break
 
-          keep-alive := should-keep-alive_ status-line resp-headers
-          te-values := resp-headers.get "Transfer-Encoding"
-          cl-values := resp-headers.get "Content-Length"
-          if not te-values.is-empty and not cl-values.is-empty:
-            throw "PROTOCOL_ERROR: response contains both Transfer-Encoding and Content-Length"
+      te-values := resp-headers.values-of_ "Transfer-Encoding"
+      cl-values := resp-headers.values-of_ "Content-Length"
+      if te-values and cl-values:
+        throw "PROTOCOL_ERROR: response contains both Transfer-Encoding and Content-Length"
 
-          has-te := not te-values.is-empty
-          is-chunked := false
-          if has-te:
-            codings := []
-            te-values.do: | raw-te |
-              (raw-te as string).split ",": | part |
-                token := trim-ows part
-                if token.is-empty:
-                  throw "PROTOCOL_ERROR: empty Transfer-Encoding coding"
-                codings.add token.to-ascii-lower
-            if codings.is-empty:
-              throw "PROTOCOL_ERROR: empty Transfer-Encoding header"
-            for i := 0; i < codings.size - 1; i++:
-              if codings[i] == "chunked":
-                throw "PROTOCOL_ERROR: non-final chunked Transfer-Encoding"
-            is-chunked = codings.last == "chunked"
-            if not is-chunked:
-              keep-alive = false
+      is-chunked := false
+      if te-values:
+        codings := []
+        te-values.do: | raw-te |
+          (raw-te as string).split ",": | part |
+            token := trim-ows part
+            if token.is-empty:
+              throw "PROTOCOL_ERROR: empty Transfer-Encoding coding"
+            codings.add token.to-ascii-lower
+        if codings.is-empty:
+          throw "PROTOCOL_ERROR: empty Transfer-Encoding header"
+        for i := 0; i < codings.size - 1; i++:
+          if codings[i] == "chunked":
+            throw "PROTOCOL_ERROR: non-final chunked Transfer-Encoding"
+        is-chunked = codings.last == "chunked"
+        if not is-chunked:
+          keep-alive = false
 
-          content-len/int? := null
-          if not cl-values.is-empty:
-            cl-values.do: | raw-cl |
-              (raw-cl as string).split ",": | part |
-                digits := trim-ows part
-                parsed-len := parse-content-length_ digits
-                if content-len != null and parsed-len != content-len:
-                  throw "PROTOCOL_ERROR: conflicting Content-Length headers"
-                content-len = parsed-len
+      content-len/int? := null
+      if cl-values:
+        cl-values.do: | raw-cl |
+          (raw-cl as string).split ",": | part |
+            digits := trim-ows part
+            parsed-len := parse-content-length_ digits
+            if content-len != null and parsed-len != content-len:
+              throw "PROTOCOL_ERROR: conflicting Content-Length headers"
+            content-len = parsed-len
 
-          no-body := method == HEAD or (code >= 100 and code < 200) or code == 204 or code == 304
+      no-body := method == HEAD or code < 200 or code == 204 or code == 304
+      idle-limit-ms := keep-alive ? (parse-keep-alive-limit-ms_ resp-headers) : null
 
-          on-eof := ::
-            reuse := false
-            state-mutex_.do:
-              if active-gen_ == gen and identical active-socket_ sock:
-                active-socket_ = null
-                if keep-alive and not closed_:
-                  idle-socket_ = sock
-                  idle-origin_ = uri.origin-key
-                  reuse = true
-            if not reuse:
-              catch: sock.close
+      on-eof := ::
+        exchange.finished = true
+        reuse := false
+        state-mutex_.do:
+          if active-gen_ == gen and identical active-socket_ sock:
+            active-socket_ = null
+            if keep-alive and not closed_:
+              idle-socket_ = sock
+              idle-origin_ = uri.origin-key
+              idle-since-us_ = Time.monotonic-us
+              idle-limit-ms_ = idle-limit-ms
+              reuse = true
+        if not reuse:
+          catch: sock.close
 
-          on-eof-close := ::
-            state-mutex_.do:
-              if active-gen_ == gen and identical active-socket_ sock:
-                active-socket_ = null
-            catch: sock.close
+      on-eof-close := ::
+        exchange.finished = true
+        state-mutex_.do:
+          if active-gen_ == gen and identical active-socket_ sock:
+            active-socket_ = null
+        catch: sock.close
 
-          timed-in := TimedBodyReader sock.in read-timeout_ abort-cb
-          body-reader/io.Reader := ?
-          if no-body:
-            body-reader = EmptyReader --on-complete=on-eof
-          else if is-chunked:
-            body-reader = ChunkedReader timed-in --max-trailer-size=max-header-size_ --on-complete=on-eof
-          else if content-len != null:
-            body-reader = FixedLengthReader timed-in content-len --on-complete=on-eof
-          else:
-            // EOF-delimited response cannot safely keep socket alive; HTTPS requires TLS close_notify.
-            body-reader = UntilEofReader timed-in
-                --on-complete=on-eof-close
-                --verify-clean-eof=(::
-                  if sock is tls13.Socket and not (sock as tls13.Socket).received-close-notify:
-                    throw "UNEXPECTED_EOF: HTTPS EOF-delimited body truncated without TLS close_notify"
-                )
+      timed-in := TimedBodyReader sock.in read-timeout_ abort-cb
+      body-reader/io.Reader := ?
+      body-size/int? := null
+      if no-body:
+        body-reader = EmptyReader --on-complete=on-eof
+        body-size = 0
+      else if is-chunked:
+        body-reader = ChunkedReader timed-in --max-trailer-size=max-header-size_ --on-complete=on-eof
+      else if content-len != null:
+        body-reader = FixedLengthReader timed-in content-len --on-complete=on-eof
+        body-size = content-len
+      else:
+        // EOF-delimited response cannot safely keep socket alive; HTTPS requires TLS close_notify.
+        body-reader = UntilEofReader timed-in
+            --on-complete=on-eof-close
+            --verify-clean-eof=(::
+              if sock is tls13.Socket and not (sock as tls13.Socket).received-close-notify:
+                throw "UNEXPECTED_EOF: HTTPS EOF-delimited body truncated without TLS close_notify"
+            )
 
-          completed = true
-          return Response
-              --status-code=code
-              --status-message=reason
-              --headers=resp-headers
-              --body=body-reader
-              --abort-callback=abort-cb
-              --read-timeout=read-timeout_
+      completed = true
+      return Response
+          --status-code=code
+          --status-message=reason
+          --headers=resp-headers
+          --body=body-reader
+          --abort-callback=abort-cb
+          --read-timeout=read-timeout_
+          --content-length=body-size
     finally:
       if not completed:
         abort-cb.call
     unreachable
+
+  /** Writes $data to $sock, bounded by the per-write timeout. */
+  write_ sock/tcp.Socket data/io.Data -> none:
+    with-timeout write-timeout_:
+      sock.out.write data
 
   send-request_
       sock/tcp.Socket
@@ -444,7 +559,7 @@ class Client:
     if not headers.contains "Host":
       hdr-buf.write "Host: $uri.host-header\r\n"
     if not headers.contains "User-Agent":
-      hdr-buf.write "User-Agent: toit-https-client/0.1\r\n"
+      hdr-buf.write "User-Agent: $constants.USER-AGENT\r\n"
     if not headers.contains "Connection":
       hdr-buf.write "Connection: keep-alive\r\n"
     if content-type and not headers.contains "Content-Type":
@@ -463,15 +578,22 @@ class Client:
     hdr-buf.write "\r\n"
 
     sock.no-delay = false
-    sock.out.write hdr-buf.bytes
+    write_ sock hdr-buf.bytes
     if has-data and data-size > 0:
       data := body as io.Data
       if data-size <= CORK-BODY-THRESHOLD_:
-        sock.out.write data
+        write_ sock data
         sock.no-delay = true
       else:
         sock.no-delay = true
-        sock.out.write data
+        // Write in slices so --write-timeout bounds the time without progress,
+        // not the duration of the whole upload.
+        pos := 0
+        while pos < data-size:
+          end := min data-size (pos + WRITE-SLICE-SIZE_)
+          with-timeout write-timeout_:
+            sock.out.write data pos end
+          pos = end
     else:
       sock.no-delay = true
 
@@ -479,12 +601,13 @@ class Client:
       reader := body as io.Reader
       while chunk := reader.read:
         if chunk.size > 0:
-          sock.no-delay = false
-          sock.out.write "$(chunk.size.to-string --radix=16)\r\n"
-          sock.out.write chunk
-          sock.out.write "\r\n"
-          sock.no-delay = true
-      sock.out.write "0\r\n\r\n"
+          with-timeout write-timeout_:
+            sock.no-delay = false
+            sock.out.write "$(chunk.size.to-string --radix=16)\r\n"
+            sock.out.write chunk
+            sock.out.write "\r\n"
+            sock.no-delay = true
+      write_ sock "0\r\n\r\n"
 
   connect-socket_ uri/ParsedUri -> tcp.Socket:
     raw/tcp.Socket? := null
@@ -545,6 +668,7 @@ class Client:
         --spki-pins=spki-pins_
         --session-ticket=cached-ticket
         --on-session-ticket=on-ticket
+        --allow-unsynced-clock=allow-unsynced-clock_
 
   take-ticket_ key/string -> tls13.ClientSessionTicket?:
     ticket-mutex_.do:
@@ -576,19 +700,53 @@ class Client:
       ticket-keys_.add key
       ticket-map_[key] = ticket
 
-  take-reusable-socket_ uri/ParsedUri -> tcp.Socket?:
+  /**
+  Takes the idle keep-alive socket if it belongs to $uri's origin and is not too old.
+  With $strict (non-idempotent or non-replayable requests) an idle socket is
+    also dropped after $DEFAULT-IDLE-REUSE-LIMIT when the server did not
+    announce its keep-alive timeout.
+  */
+  take-reusable-socket_ uri/ParsedUri --strict/bool -> tcp.Socket?:
     sock/tcp.Socket? := null
     origin/string? := null
+    since-us := 0
+    limit-ms/int? := null
     state-mutex_.do:
       sock = idle-socket_
       idle-socket_ = null
       origin = idle-origin_
       idle-origin_ = null
+      since-us = idle-since-us_
+      limit-ms = idle-limit-ms_
     if not sock: return null
-    if origin != uri.origin-key:
+    if not limit-ms and strict: limit-ms = DEFAULT-IDLE-REUSE-LIMIT.in-ms
+    idle-ms := (Time.monotonic-us - since-us) / 1000
+    if origin != uri.origin-key or (limit-ms and idle-ms >= limit-ms):
       catch: sock.close
       return null
     return sock
+
+  /**
+  Parses `Keep-Alive: timeout=N` into a reuse limit in milliseconds (N seconds
+    minus a safety margin), or `null` if absent or malformed.
+  */
+  static parse-keep-alive-limit-ms_ headers/Headers -> int?:
+    values := headers.values-of_ "Keep-Alive"
+    if not values: return null
+    values.do: | raw/string |
+      raw.split ",": | part |
+        param := trim-ows part
+        eq := param.index-of "="
+        if eq > 0 and (trim-ows param[..eq]).to-ascii-lower == "timeout":
+          digits := trim-ows param[eq + 1..]
+          if digits.size > 0 and digits.size <= 6:
+            all-digits := true
+            digits.do: | c |
+              if c < '0' or c > '9': all-digits = false
+            if all-digits:
+              seconds := min (int.parse digits) MAX-KEEP-ALIVE-TIMEOUT-S_
+              return max 0 (seconds * 1000 - KEEP-ALIVE-MARGIN-MS_)
+    return null
 
   abort-active-socket_ -> none:
     s/tcp.Socket? := null
@@ -636,3 +794,10 @@ class Client:
       if lower.contains "close": return false
       if lower.contains "keep-alive": return true
     return status-line.starts-with "HTTP/1.1 "
+
+/** Per-request state shared between the response body readers and the abort callback. */
+class Exchange_:
+  /** Whether the body was read to the end (or the exchange was aborted). */
+  finished/bool := false
+  /** Whether at least one byte of the response status line was received. */
+  response-started/bool := false

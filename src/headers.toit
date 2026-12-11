@@ -2,6 +2,16 @@
 // Use of this source code is governed by an MIT-style license that can be
 // found in the LICENSE file.
 
+/** Strips leading and trailing HTTP optional whitespace (`SP` / `HTAB`). */
+trim-ows s/string -> string:
+  start := 0
+  while start < s.size and (s[start] == ' ' or s[start] == '\t'):
+    start++
+  end := s.size
+  while end > start and (s[end - 1] == ' ' or s[end - 1] == '\t'):
+    end--
+  return s[start..end]
+
 /** Returns whether $s is a non-empty RFC 9110 Section 5.6.2 `token` (`1*tchar`). */
 is-valid-http-token s/string -> bool:
   if s.is-empty: return false
@@ -35,10 +45,22 @@ class Headers:
   keys_/Map := {:}    // lower-name -> original-name
   values_/Map := {:}  // lower-name -> List<string>
 
-  /** Returns a list of all values for $name (case-insensitive), or `[]` if absent. */
+  /**
+  Returns a list of all values for $name (case-insensitive), or `[]` if absent.
+
+  The returned list is a fresh copy that the caller may modify. Use $single
+    or $contains to avoid the allocation when only one value is needed.
+  */
   get name/string -> List:
     v := values_.get name.to-ascii-lower
     return v ? (v as List).copy : []
+
+  /**
+  Returns the internal value list for $name, or `null` if absent.
+  Internal: the list must not be modified.
+  */
+  values-of_ name/string -> List?:
+    return values_.get name.to-ascii-lower
 
   /** Returns the last value for $name (case-insensitive), or `null` if absent. */
   single name/string -> string?:
