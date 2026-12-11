@@ -9,9 +9,9 @@ dependencies:
     path: ..
   https-server:
     url: github.com/close2/toit-https-server
-    version: ^0.1.2
+    version: ^0.2.0
   tls13:
     url: github.com/close2/toit-tls13
-    version: ^0.2.1
+    version: ^0.3.0
 environment:
   sdk: ^2.0.0
